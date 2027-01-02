@@ -1,0 +1,513 @@
+---
+name: liquid-glass-android
+description: Native Android "Liquid Glass" effect (real Snell-law refraction + sharp 4x-supersampled white inner highlight) built with an AGSL RuntimeShader and Jetpack Compose GraphicsLayer — no WebView, no HTML/CSS/SVG. Use this skill whenever the user asks for liquid glass, glass morphism with refraction, iOS-26-style glass, a "lens" or "refracting" effect, or a glassy look on an Android Compose element such as a Button, Pill/Capsule, SearchBar, Switch thumb, floating bottom bar, or Card, even if they never say "AGSL" or "shader". Requires Android 13+ (API 33); older versions fall back to a plain translucent surface.
+---
+
+# Liquid Glass Android
+
+> **ملخص بالعربية:** هذه المهارة تضيف تأثير "الزجاج السائل" (Liquid Glass) لأي عنصر في تطبيق أندرويد (زر، كبسولة، شريط بحث، بطاقة...) بكود أصلي 100% عبر شيدر AGSL على الـ GPU وJetpack Compose، بدون WebView. التأثير يكسر (يعمل refraction) الخلفية الحقيقية خلف العنصر ويضيف ظلًا أبيض داخليًا حادًا على الحواف، بينما يبقى النص والأيقونات واضحة فوقه. يعمل على Android 13 (API 33) وما فوق، وعلى الإصدارات الأقدم يظهر سطح شفاف عادي بدون انهيار.
+
+## 1. What this skill does
+
+Applies a **Liquid Glass** look to **one specific Android UI element**:
+
+- **Refraction:** the background *behind* the element is bent like light passing through a thick glass lens (Snell's law, default index of refraction `1.5`). Details near the rim are pulled and magnified toward the edge, like a real glass bead.
+- **Inner highlight:** a razor-sharp white `1dp` inner shadow along the rim, lit from an angle (default `55°`), anti-aliased with 4x supersampling so curved edges are never jagged.
+- **Subtle tint:** a `6%` white tint so the glass reads as a surface.
+- **Crisp foreground:** text and icons are drawn *on top of* the glass, so they are never warped.
+
+Everything runs on the GPU per pixel. There is no bitmap, no PNG, no WebView.
+
+### How it works in three layers
+
+```
+┌────────────────────────────────────────────────────────┐
+│ 3. Foreground content (Text / Icon)   ← sharp, on top  │
+├────────────────────────────────────────────────────────┤
+│ 2. Glass layer: backdrop copy + 6% tint                │
+│    → passed through the AGSL shader (refraction +      │
+│      inner highlight), clipped to the pill/rounded rect│
+├────────────────────────────────────────────────────────┤
+│ 1. Background container recorded into a GraphicsLayer  │
+│    (Modifier.liquidGlassBackdrop)                      │
+└────────────────────────────────────────────────────────┘
+```
+
+**Why the backdrop must be recorded:** on Android, a `RenderEffect` on a node can only see pixels drawn inside that node's own render layer. So the background container is recorded into a Compose `GraphicsLayer`, and each glass element re-draws that layer (offset to its own position) inside itself. The shader then refracts the *actual* pixels behind the element.
+
+## 2. When to use / when not to use
+
+**Use when** the user wants a glass / liquid-glass / refracting look on a native Compose element (Button, Capsule, SearchBar, Switch thumb, floating bar, Card).
+
+**Do not use when:**
+- The user wants a plain blur or frosted-glass blur only (this effect refracts; it does not blur).
+- The target is a classic XML `View` hierarchy with no Compose. The code below is Compose-only; XML screens would have to host both the background and the glass element inside one `ComposeView`.
+- The app must show the effect on Android 12 or older (it will not; only the translucent fallback appears).
+
+## 3. Requirements
+
+| Item | Requirement |
+|---|---|
+| Android version for the effect | **API 33+ (Android 13 / TIRAMISU)** |
+| Older versions | Safe fallback: no shader, no crash (see section 9) |
+| Jetpack Compose | UI 1.7+ (needed for `rememberGraphicsLayer`, `GraphicsLayer.record`, `drawLayer`) |
+| Extra libraries | None |
+| Forbidden | `WebView`, HTML/CSS/SVG, bitmap or PNG pipelines |
+
+## 4. Strict rules (follow literally)
+
+1. **100% native Android only. Never use a `WebView`.** Use only the AGSL `RuntimeShader` and Compose `GraphicsLayer` / `RenderEffect`.
+2. **Apply the effect only to the element the user points at.** Do not build a demo screen, animated background, slider control panel, showcase text, or any "environment" around the element unless explicitly asked.
+3. **Always use the default settings** (section 5) unless the user specifies a different value.
+4. If the user changes **one** setting (e.g. "shadow thickness 3"), **change only that value** and leave the rest at default. Do not re-tune anything else.
+5. **Do not re-derive or "simplify" the refraction/shadow math.** Use the AGSL shader and Kotlin code in section 7 exactly as written. It already fixes four bugs:
+   - **Corner distortion** on rounded shapes → exact analytic `boxNormal`.
+   - **Edge barcode/clamping distortion** → inward convex-lens displacement `fragCoord - n * disp`.
+   - **Center-line splitting** on compact pills/buttons → `effectiveBezel = min(uBezel, maxHalf)`, keeping the `40:50` thickness-to-bezel ratio.
+   - **Jagged/dotted 1dp inner shadow** on curved edges → 4x Rotated-Grid Supersampling (`evalShadowSample`).
+6. **Critical backdrop rule:** you **must** attach `Modifier.liquidGlassBackdrop(backdrop)` to the background container and pass the same `backdrop` state to `LiquidGlassBox(backdrop = backdrop)`. Without it the shader has nothing real to refract.
+7. `LiquidGlassBox` already applies the `Color.White.copy(alpha = 0.06f)` tint (via `LiquidGlassConfig.tintColor`) so the refraction is visible. Do not add another tint.
+8. Do not add a `border`, an external `shadow` / `elevation`, or any other effect that was not requested.
+9. On `Build.VERSION.SDK_INT < 33`, fall back to the translucent surface without crashing (already handled by the code).
+
+## 5. Default settings (do not change unless explicitly asked)
+
+| Setting | Default | What it controls |
+|---|---|---|
+| Surface | `LiquidSurface.CONVEX_SQUIRCLE` (`1`) | Shape of the glass profile (see below) |
+| Refractive index (`ior`) | `1.5f` | How strongly light bends. Higher = stronger distortion |
+| Glass thickness (`thicknessDp`) | `40f` | How "tall" the glass lens is. Thicker = bigger displacement |
+| Bezel width (`bezelDp`) | `50f` | Width of the curved rim zone where refraction happens (auto-shrinks on small elements) |
+| Inner shadow thickness (`shadow.thicknessDp`) | `1f` | Width of the white inner highlight line |
+| Shadow angle (`shadow.angleDeg`) | `55f` | Direction the highlight light comes from |
+| Shadow intensity (`shadow.intensity`) | `0.36f` | Opacity/strength of the highlight |
+| Radius (`radiusDp`) | `null` | `null` = automatic pill/capsule (`min(w, h) / 2`) |
+| Tint (`tintColor`) | `White @ 6%` | Base translucent surface |
+
+**Surface types:**
+
+| Enum | Id | Look |
+|---|---|---|
+| `CONVEX_CIRCLE` | 0 | Round-profile convex lens |
+| `CONVEX_SQUIRCLE` | 1 | **Default.** Convex lens with flatter center and tighter rim (iOS-like) |
+| `CONCAVE_SQUIRCLE` | 2 | Inverted profile (bends the other way) |
+| `LIP_SQUIRCLE` | 3 | Blend of convex and concave (raised-lip look) |
+
+## 6. How the shader fixes work (reference)
+
+- **Exact analytic normal (`boxNormal`):** computes the true refraction normal at every point of a rounded rectangle with any corner radius, so corners do not pinch.
+- **Inward Snell's-law lens (`fragCoord - n * disp`):** samples the background from slightly inside the shape, bending interior details smoothly toward the rim with no clamping at the boundary. This mirrors the SVG `feDisplacementMap` approach.
+- **Medial-axis adaptation (`effectiveBezel`):** on thin buttons/capsules/search bars (height < 100dp) the slope reaches `0` at the center, so the two opposing bezels never create a visible seam.
+- **4x RGSS inner shadow:** the `1dp` highlight is evaluated at 4 rotated sub-pixel offsets per pixel, producing a sharp anti-aliased line with no gap at `sdf == 0`.
+- **Compile once:** the `RuntimeShader` is created once via `remember`; there is no CPU bitmap allocation or encoding.
+
+## 7. The code (use as-is, do not touch the math)
+
+Create `LiquidGlass.kt`:
+
+```kotlin
+package com.ui.liquidglass
+
+import android.graphics.RenderEffect
+import android.graphics.RuntimeShader
+import android.os.Build
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.GraphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.unit.dp
+import org.intellij.lang.annotations.Language
+import kotlin.math.min
+
+enum class LiquidSurface(val id: Int) {
+    CONVEX_CIRCLE(0),
+    CONVEX_SQUIRCLE(1),
+    CONCAVE_SQUIRCLE(2),
+    LIP_SQUIRCLE(3)
+}
+
+@Stable
+data class LiquidShadowConfig(
+    val thicknessDp: Float = 1f,
+    val angleDeg: Float = 55f,
+    val intensity: Float = 0.36f
+)
+
+@Stable
+data class LiquidGlassConfig(
+    val surface: LiquidSurface = LiquidSurface.CONVEX_SQUIRCLE,
+    val ior: Float = 1.5f,
+    val thicknessDp: Float = 40f,
+    val bezelDp: Float = 50f,
+    val radiusDp: Float? = null, // null = automatic pill/capsule radius (min(w, h) / 2)
+    val tintColor: Color = Color.White.copy(alpha = 0.06f),
+    val shadow: LiquidShadowConfig = LiquidShadowConfig()
+)
+
+/**
+ * Holds the shared GraphicsLayer and root coordinates of the background container
+ * so any Liquid Glass element on screen can refract the live pixels directly behind it.
+ */
+@Stable
+class LiquidGlassBackdropState internal constructor(
+    val graphicsLayer: GraphicsLayer
+) {
+    var originInRoot by mutableStateOf(Offset.Zero)
+        internal set
+    var invalidationTick by mutableStateOf(0)
+        internal set
+
+    fun invalidate() {
+        invalidationTick++
+    }
+}
+
+@Composable
+fun rememberLiquidGlassBackdrop(): LiquidGlassBackdropState {
+    val layer = rememberGraphicsLayer()
+    return remember(layer) { LiquidGlassBackdropState(layer) }
+}
+
+/**
+ * Apply this modifier to the background container (the screen/box behind your glass elements).
+ * It records the background into a GPU GraphicsLayer with zero CPU overhead.
+ */
+fun Modifier.liquidGlassBackdrop(
+    state: LiquidGlassBackdropState,
+    scrollOrAnimationTrigger: Any? = null
+): Modifier = this
+    .onGloballyPositioned { coords ->
+        state.originInRoot = coords.positionInRoot()
+    }
+    .drawWithContent {
+        @Suppress("UNUSED_VARIABLE")
+        val trigger = scrollOrAnimationTrigger
+        state.graphicsLayer.record {
+            this@drawWithContent.drawContent()
+        }
+        drawLayer(state.graphicsLayer)
+    }
+
+@Language("AGSL")
+private const val LIQUID_GLASS_AGSL = """
+    uniform shader content;
+    uniform float2 uResolution;
+    uniform float uRadius;
+    uniform float uBezel;
+    uniform float uThickness;
+    uniform float uIor;
+    uniform int uSurfaceType;
+    uniform float uShadowThickness;
+    uniform float uShadowAngleRad;
+    uniform float uShadowIntensity;
+
+    float clamp01(float x) {
+        return clamp(x, 0.0, 1.0);
+    }
+
+    float convexCircle(float x) {
+        float c = clamp01(x);
+        return sqrt(max(0.0, 1.0 - (1.0 - c) * (1.0 - c)));
+    }
+
+    float convexSquircle(float x) {
+        float c = clamp01(x);
+        return pow(max(0.0, 1.0 - pow(1.0 - c, 4.0)), 0.25);
+    }
+
+    float smootherstep(float x) {
+        float c = clamp01(x);
+        return c * c * c * (c * (c * 6.0 - 15.0) + 10.0);
+    }
+
+    float evalSurface(float x, int type) {
+        if (type == 0) return convexCircle(x);
+        if (type == 2) return 1.0 - convexSquircle(x);
+        if (type == 3) {
+            float t = smootherstep(x);
+            float a = convexSquircle(x);
+            float b = 1.0 - a;
+            return a * (1.0 - t) + b * t;
+        }
+        return convexSquircle(x);
+    }
+
+    // Exact Snell's law refraction displacement along surface normal
+    float dispAt(float distPx, float bezelPx, float thicknessPx) {
+        float x = clamp01(distPx / max(1.0, bezelPx));
+        float h = evalSurface(x, uSurfaceType) * thicknessPx;
+        float d = 0.001;
+        float x1 = max(0.0, x - d);
+        float x2 = min(1.0, x + d);
+        float slope = ((evalSurface(x2, uSurfaceType) - evalSurface(x1, uSurfaceType)) / max(1e-5, x2 - x1)) * (thicknessPx / max(1.0, bezelPx));
+
+        float2 N = normalize(float2(-slope, 1.0));
+        float2 I = float2(0.0, -1.0);
+        float eta = 1.0 / max(1.001, uIor);
+        float cosI = -dot(I, N);
+        float sin2T = eta * eta * (1.0 - cosI * cosI);
+        if (sin2T > 1.0) return 0.0;
+        float cosT = sqrt(1.0 - sin2T);
+        float2 T = eta * I + (eta * cosI - cosT) * N;
+        if (abs(T.y) < 1e-5) return 0.0;
+        return (-h / T.y) * T.x;
+    }
+
+    // Generic rounded-rect SDF
+    float boxSdf(float2 p, float2 halfSize, float r) {
+        float2 q = abs(p) - halfSize + r;
+        return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    }
+
+    // Exact analytic normal (fixes corner distortion on any rounded rect)
+    float2 boxNormal(float2 p, float2 halfSize, float r) {
+        float2 s = float2(p.x < 0.0 ? -1.0 : 1.0, p.y < 0.0 ? -1.0 : 1.0);
+        float2 q = abs(p) - halfSize + r;
+        if (q.x > 0.0 && q.y > 0.0) {
+            return s * normalize(q);
+        }
+        return (q.x > q.y) ? float2(s.x, 0.0) : float2(0.0, s.y);
+    }
+
+    // Sub-pixel sample for 4x Rotated-Grid Supersampled (RGSS) white inner shadow
+    float evalShadowSample(float2 p, float2 halfSize, float r, float feather, float2 lightDir) {
+        float dd = boxSdf(p, halfSize, r);
+        if (dd > feather || -dd > uShadowThickness + feather) {
+            return 0.0;
+        }
+        float edge = -dd;
+        float band = clamp01((uShadowThickness - edge) / max(0.001, uShadowThickness));
+        float sharp = pow(band, 0.6);
+        float edgeAA = clamp01((feather - dd) / (2.0 * feather));
+        float2 n = boxNormal(p, halfSize, r);
+        float k = abs(dot(n, lightDir));
+        return clamp01(sharp * edgeAA * pow(k, 1.8) * uShadowIntensity);
+    }
+
+    half4 main(float2 fragCoord) {
+        float2 halfSize = uResolution * 0.5;
+        float maxHalf = min(halfSize.x, halfSize.y);
+        float r = clamp(uRadius, 0.0, maxHalf);
+        float2 p = fragCoord - halfSize;
+
+        float dd = boxSdf(p, halfSize, r);
+        if (dd > 1.0) {
+            return half4(0.0);
+        }
+
+        // Adapt bezel to element half-size so slope smoothly hits 0.0 at the center without a seam
+        // while preserving the exact thickness/bezel ratio (40/50)
+        float effectiveBezel = min(uBezel, maxHalf);
+        float effectiveThickness = uThickness * (effectiveBezel / max(1.0, uBezel));
+
+        float2 n = boxNormal(p, halfSize, r);
+        float edgeDist = clamp(-dd, 0.0, effectiveBezel);
+        float disp = (dd <= 0.0) ? dispAt(edgeDist, effectiveBezel, effectiveThickness) : 0.0;
+
+        // Displace sampling coordinate INWARD (-n * disp) for true convex lens refraction
+        float2 sampleCoord = clamp(fragCoord - n * disp, float2(0.5), uResolution - float2(0.5));
+        half4 baseColor = content.eval(sampleCoord);
+
+        // 4x Rotated-Grid Supersampled (RGSS) sharp white inner shadow
+        float feather = max(0.9, uShadowThickness * 0.15);
+        if (dd <= feather + 1.0 && -dd <= uShadowThickness + feather + 1.0) {
+            float2 lightDir = float2(cos(uShadowAngleRad), sin(uShadowAngleRad));
+            float s0 = evalShadowSample(p + float2(-0.375, -0.125), halfSize, r, feather, lightDir);
+            float s1 = evalShadowSample(p + float2( 0.125, -0.375), halfSize, r, feather, lightDir);
+            float s2 = evalShadowSample(p + float2(-0.125,  0.375), halfSize, r, feather, lightDir);
+            float s3 = evalShadowSample(p + float2( 0.375,  0.125), halfSize, r, feather, lightDir);
+            float shadowAlpha = (s0 + s1 + s2 + s3) * 0.25;
+
+            baseColor.rgb = mix(baseColor.rgb, half3(1.0), half(shadowAlpha));
+            baseColor.a = max(baseColor.a, half(shadowAlpha));
+        }
+
+        float outerAA = clamp01(0.5 - dd);
+        return baseColor * half(outerAA);
+    }
+"""
+
+/**
+ * Low-level GPU shader modifier. Compiles the AGSL RuntimeShader once per lifecycle.
+ */
+fun Modifier.liquidGlassShader(
+    config: LiquidGlassConfig = LiquidGlassConfig()
+): Modifier {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return this
+
+    return composed {
+        val shader = remember { RuntimeShader(LIQUID_GLASS_AGSL) }
+
+        this.graphicsLayer {
+            val wPx = size.width.coerceAtLeast(2f)
+            val hPx = size.height.coerceAtLeast(2f)
+            val radiusPx = config.radiusDp?.let { it * density } ?: (min(wPx, hPx) / 2f)
+
+            shader.setFloatUniform("uResolution", wPx, hPx)
+            shader.setFloatUniform("uRadius", radiusPx)
+            shader.setFloatUniform("uBezel", config.bezelDp * density)
+            shader.setFloatUniform("uThickness", config.thicknessDp * density)
+            shader.setFloatUniform("uIor", config.ior)
+            shader.setIntUniform("uSurfaceType", config.surface.id)
+            shader.setFloatUniform("uShadowThickness", config.shadow.thicknessDp * density)
+            shader.setFloatUniform(
+                "uShadowAngleRad",
+                Math.toRadians(config.shadow.angleDeg.toDouble()).toFloat()
+            )
+            shader.setFloatUniform("uShadowIntensity", config.shadow.intensity)
+
+            renderEffect = RenderEffect
+                .createRuntimeShaderEffect(shader, "content")
+                .asComposeRenderEffect()
+            clip = true
+        }
+    }
+}
+
+/**
+ * Ready-to-use Liquid Glass container for Jetpack Compose (Button, Capsule, SearchBar, Card, Switch thumb).
+ * Automatically refracts the live `backdrop` behind this element while keeping `content` (icons/text) crisp on top.
+ *
+ * @param backdrop The [LiquidGlassBackdropState] attached to the background container via [Modifier.liquidGlassBackdrop].
+ * @param modifier Modifier for sizing, positioning, padding, or dragging.
+ * @param screenOffsetPx Optional live pixel offset (e.g. during finger drag) for 0ms zero-lag synchronization.
+ * @param config Optional [LiquidGlassConfig] (uses exact skill defaults if omitted).
+ */
+@Composable
+fun LiquidGlassBox(
+    backdrop: LiquidGlassBackdropState,
+    modifier: Modifier = Modifier,
+    screenOffsetPx: Offset = Offset.Zero,
+    config: LiquidGlassConfig = LiquidGlassConfig(),
+    contentAlignment: Alignment = Alignment.Center,
+    content: @Composable BoxScope.() -> Unit = {}
+) {
+    var basePosInRoot by remember { mutableStateOf(Offset.Zero) }
+    val shape = config.radiusDp?.let { RoundedCornerShape(it.dp) } ?: CircleShape
+
+    Box(
+        modifier = modifier.onGloballyPositioned { coords ->
+            basePosInRoot = coords.positionInRoot()
+        },
+        contentAlignment = contentAlignment
+    ) {
+        // 1. Refracted Backdrop + 6% Translucent Tint + 4x RGSS Inner Shadow Layer
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .clip(shape)
+                .liquidGlassShader(config)
+                .drawWithContent {
+                    @Suppress("UNUSED_VARIABLE")
+                    val tick = backdrop.invalidationTick
+                    val relX = (basePosInRoot.x - backdrop.originInRoot.x) + screenOffsetPx.x
+                    val relY = (basePosInRoot.y - backdrop.originInRoot.y) + screenOffsetPx.y
+
+                    translate(left = -relX, top = -relY) {
+                        drawLayer(backdrop.graphicsLayer)
+                    }
+                    drawContent()
+                }
+                .background(config.tintColor)
+        )
+
+        // 2. Crisp Foreground Content (Text, Icons, TextField)
+        content()
+    }
+}
+```
+
+## 8. How to apply it
+
+### Step 1: Create the backdrop and attach it to the background container
+
+```kotlin
+val backdrop = rememberLiquidGlassBackdrop()
+
+Box(modifier = Modifier.fillMaxSize()) {
+    // Background layer (images, scrolling text, lists, etc.)
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .liquidGlassBackdrop(backdrop, scrollOrAnimationTrigger = scrollState.value)
+            .verticalScroll(scrollState)
+    ) {
+        // ... existing background content ...
+    }
+
+    // Step 2: wrap the target element in LiquidGlassBox (full defaults)
+    LiquidGlassBox(
+        backdrop = backdrop,
+        modifier = Modifier
+            .align(Alignment.TopCenter)
+            .height(54.dp)
+            .fillMaxWidth(0.9f)
+    ) {
+        Text("Search or Button Content", color = Color.White)
+    }
+
+    // Step 3: user changes ONE value (e.g. shadow thickness = 3f)
+    LiquidGlassBox(
+        backdrop = backdrop,
+        config = LiquidGlassConfig(shadow = LiquidShadowConfig(thicknessDp = 3f)),
+        modifier = Modifier.size(width = 140.dp, height = 50.dp)
+    ) {
+        Text("Custom Shadow", color = Color.White)
+    }
+
+    // Step 4: user wants a specific corner radius (e.g. 16dp card instead of a pill)
+    LiquidGlassBox(
+        backdrop = backdrop,
+        config = LiquidGlassConfig(radiusDp = 16f),
+        modifier = Modifier.size(width = 200.dp, height = 120.dp)
+    ) {
+        Text("Card Content", color = Color.White)
+    }
+}
+```
+
+### Quick map: user request → what to change
+
+| User says | Change only |
+|---|---|
+| "stronger / weaker distortion" | `ior` (or `thicknessDp`) |
+| "thicker highlight line" | `shadow.thicknessDp` |
+| "light from another side" | `shadow.angleDeg` |
+| "brighter / softer highlight" | `shadow.intensity` |
+| "rounded card, not a pill" | `radiusDp` |
+| "different glass shape" | `surface` |
+| "slightly more/less frosted" | `tintColor` alpha |
+
+## 9. Fallback and limitations
+
+- **API < 33:** `liquidGlassShader` returns the modifier unchanged, so no refraction and no highlight. The element shows the backdrop copy plus the 6% tint, with no crash.
+- **No blur:** this is refraction, not frosted blur. Text over very busy backgrounds can lose contrast; keep foreground text white/bold or use a calmer background if legibility suffers.
+- **Cost grows with glass area and count:** every glass element runs the shader on all its pixels and re-draws the backdrop layer. Prefer a few small elements (buttons, bars) over many large cards.
+- **Live updates:** when the background moves (scroll/animation), pass a changing value through `scrollOrAnimationTrigger` (or call `backdrop.invalidate()`) so the glass refreshes. Verify on a real device that the glass follows the scroll.
+- **Same Compose tree:** the glass element and its backdrop container must live in the same Compose hierarchy.
+
+## 10. Final reminder for the executing AI
+
+This file contains the native Android AGSL GPU effect only. **Never use a WebView.** Do not wrap it in a demo screen, extra showcase text, or a slider control panel unless explicitly requested. Attach `liquidGlassBackdrop` to the background and wrap the target element in `LiquidGlassBox` using the exact defaults above unless told otherwise.
